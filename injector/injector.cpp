@@ -9,8 +9,8 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <linux/elf.h>
 #include <linux/uio.h>
-#include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -104,6 +104,12 @@ bool SetRegs(pid_t pid, const struct user_pt_regs& regs) {
     return ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, &iov) == 0;
 }
 
+void ClearSyscall(pid_t pid) {
+    int sysno = -1;
+    struct iovec iov{&sysno, sizeof(sysno)};
+    ptrace(PTRACE_SETREGSET, pid, NT_ARM_SYSTEM_CALL, &iov);
+}
+
 bool WriteRemote(pid_t pid, uintptr_t addr, const void* data, size_t size) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/mem", pid);
@@ -132,26 +138,43 @@ bool CallRemote(pid_t pid, uintptr_t funcAddr, const uint64_t* args, int numArgs
     for (int i = 0; i < numArgs && i < 8; ++i) {
         regs.regs[i] = args[i];
     }
-    regs.regs[30] = 0; // LR = 0 -> triggers SIGSEGV when function returns
+    regs.sp = (regs.sp - 0x500ULL) & ~0xFULL;
+    regs.regs[30] = 0; // LR = 0 -> SIGSEGV trap on return
     regs.pc = funcAddr;
-    if (!SetRegs(pid, regs)) return false;
+    regs.pstate &= ~0xFULL; // clear NZCV/mode bits safely, keep EL0t
 
-    if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) != 0) return false;
+    ClearSyscall(pid);
+    if (!SetRegs(pid, regs)) {
+        fprintf(stderr, "SetRegs failed: %s\n", strerror(errno));
+        return false;
+    }
+
+    if (ptrace(PTRACE_CONT, pid, nullptr, nullptr) != 0) {
+        fprintf(stderr, "PTRACE_CONT failed: %s\n", strerror(errno));
+        return false;
+    }
 
     int status = 0;
     while (waitpid(pid, &status, WUNTRACED) > 0) {
         if (WIFSTOPPED(status)) {
             int sig = WSTOPSIG(status);
-            if (sig == SIGSEGV) {
+            if (sig == SIGSEGV || sig == SIGTRAP || sig == SIGILL) {
                 struct user_pt_regs outRegs{};
-                if (GetRegs(pid, outRegs) && outRegs.pc == 0) {
-                    retVal = outRegs.regs[0];
-                    return true;
+                if (GetRegs(pid, outRegs)) {
+                    if (outRegs.pc == 0) {
+                        retVal = outRegs.regs[0];
+                        return true;
+                    }
+                    fprintf(stderr, "Remote fault sig=%d pc=0x%llx x0=0x%llx\n",
+                            sig,
+                            static_cast<unsigned long long>(outRegs.pc),
+                            static_cast<unsigned long long>(outRegs.regs[0]));
                 }
                 return false;
             }
             ptrace(PTRACE_CONT, pid, nullptr, reinterpret_cast<void*>(static_cast<uintptr_t>(sig)));
         } else {
+            fprintf(stderr, "waitpid unexpected status=0x%x\n", status);
             return false;
         }
     }
@@ -174,13 +197,15 @@ int main(int argc, char** argv) {
     printf("Target PID: %d\n", pid);
 
     const char* soPath = argv[2];
-    uintptr_t remoteDlopen = ResolveRemoteSym(pid, "libdl.so", reinterpret_cast<void*>(&dlopen));
-    uintptr_t remoteMmap = ResolveRemoteSym(pid, "libc.so", reinterpret_cast<void*>(&mmap));
-    if (!remoteDlopen || !remoteMmap) {
-        fprintf(stderr, "Failed to resolve remote dlopen/mmap (dlopen=0x%lx mmap=0x%lx)\n",
-                static_cast<unsigned long>(remoteDlopen), static_cast<unsigned long>(remoteMmap));
+    uintptr_t remoteDlopen = ResolveRemoteSym(pid, "/libdl.so", reinterpret_cast<void*>(&dlopen));
+    if (!remoteDlopen) {
+        remoteDlopen = ResolveRemoteSym(pid, "libdl.so", reinterpret_cast<void*>(&dlopen));
+    }
+    if (!remoteDlopen) {
+        fprintf(stderr, "Failed to resolve remote dlopen\n");
         return 3;
     }
+    printf("Remote dlopen: 0x%lx\n", static_cast<unsigned long>(remoteDlopen));
 
     if (ptrace(PTRACE_ATTACH, pid, nullptr, nullptr) != 0) {
         fprintf(stderr, "PTRACE_ATTACH failed: %s\n", strerror(errno));
@@ -199,27 +224,23 @@ int main(int argc, char** argv) {
     }
 
     bool ok = false;
-    uint64_t remoteMem = 0;
-    uint64_t mmapArgs[6] = {0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, static_cast<uint64_t>(-1), 0};
-    if (CallRemote(pid, remoteMmap, mmapArgs, 6, remoteMem) && remoteMem != 0 &&
-        remoteMem != static_cast<uint64_t>(-1)) {
-        size_t len = strlen(soPath) + 1;
-        if (WriteRemote(pid, remoteMem, soPath, len)) {
-            uint64_t dlArgs[2] = {remoteMem, RTLD_NOW};
-            uint64_t handle = 0;
-            if (CallRemote(pid, remoteDlopen, dlArgs, 2, handle) && handle != 0) {
-                printf("Injected! dlopen handle=0x%lx\n", static_cast<unsigned long>(handle));
-                ok = true;
-            } else {
-                fprintf(stderr, "Remote dlopen returned NULL (check SELinux / path permissions)\n");
-            }
+    uintptr_t strAddr = (static_cast<uintptr_t>(origRegs.sp) - 0x400ULL) & ~0xFULL;
+    size_t len = strlen(soPath) + 1;
+    if (WriteRemote(pid, strAddr, soPath, len)) {
+        uint64_t dlArgs[2] = {static_cast<uint64_t>(strAddr), RTLD_NOW | RTLD_GLOBAL};
+        uint64_t handle = 0;
+        if (CallRemote(pid, remoteDlopen, dlArgs, 2, handle) && handle != 0) {
+            printf("Injected! dlopen handle=0x%lx\n", static_cast<unsigned long>(handle));
+            ok = true;
         } else {
-            fprintf(stderr, "WriteRemote failed\n");
+            fprintf(stderr, "Remote dlopen failed (handle=0x%llx)\n",
+                    static_cast<unsigned long long>(handle));
         }
     } else {
-        fprintf(stderr, "Remote mmap failed\n");
+        fprintf(stderr, "WriteRemote to stack failed\n");
     }
 
+    ClearSyscall(pid);
     SetRegs(pid, origRegs);
     ptrace(PTRACE_DETACH, pid, nullptr, nullptr);
     return ok ? 0 : 7;
