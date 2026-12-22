@@ -47,7 +47,7 @@ public class MainActivity extends Activity {
         root.addView(lblPkg);
 
         etPkg = new EditText(this);
-        etPkg.setText("skitlse");
+        etPkg.setText("com.standrise.game");
         etPkg.setTextColor(Color.WHITE);
         etPkg.setBackgroundColor(Color.rgb(30, 34, 44));
         etPkg.setPadding(24, 18, 24, 18);
